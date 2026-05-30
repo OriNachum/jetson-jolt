@@ -2,125 +2,87 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## Overview
+## What this repo is
 
-This repository is a Jetson setup system that includes the `jetson-containers` framework - a modular container build system for AI/ML packages on NVIDIA Jetson devices. The repository provides system setup scripts and integrates the jetson-containers framework as a Git submodule.
+This repo is **`jetson-jolt`** — a pure-Python [Click](https://click.palletsprojects.com/) CLI (published to PyPI as `jetson-jolt`) that **sets up and configures NVIDIA Jetson devices**: Docker + NVIDIA runtime, swap/zRAM, NVMe SSD, power mode, and the desktop GUI. It probes hardware, writes an environment profile, and applies host configuration.
 
-## Common Commands
+It is **not** a container-build framework. Despite the directory being named `jetson-cli` and some stale references (see "Stale references" below), there is **no `jetson-containers/` submodule here** — that framework lives in separate repos in the workspace (`jetson-containers-nv`, `jetson-containers-dusty`). Commands like `jetson-containers build pytorch` belong to those repos, not this one. Don't try to build containers from here.
 
-### Jetson Jolt (Recommended)
+History: commit `feat(framework): migrate to python` rewrote a set of bash scripts into the Python SDK below; `chore(jolt); rename to jetson-jolt` renamed the package. The original bash scripts are preserved in `scripts/` but are **legacy reference** — the CLI no longer shells out to them.
+
+## Common commands
+
 ```bash
-# Install the CLI package globally
-pip install jetson-jolt
+# Dev install (editable, with test/lint tools)
+pip install -e ".[dev]"
 
-# System operations
-jetson-jolt probe                        # analyze system configuration
-jetson-jolt init                         # create environment profile
-jetson-jolt setup                        # complete system setup
-jetson-jolt configure docker             # configure specific components
-jetson-jolt status                       # show system status
+# Run the CLI
+jetson-jolt --help
+jetson-jolt probe                 # analyze the system (table | --output json|yaml | --save FILE | --tests a,b)
+jetson-jolt init                  # write an environment profile (.env)
+jetson-jolt setup                 # full setup (--skip-docker/--skip-swap/--skip-ssd, --interactive/--non-interactive)
+jetson-jolt configure docker      # one component: docker | swap | ssd | power | gui
+jetson-jolt status                # status table (--format json)
+jetson-jolt disable-zram          # stop+disable nvzramconfig and active zRAM devices
 ```
 
-### Container Building
+### Running off a Jetson (dev machines / CI)
+The CLI group warns when it can't detect Jetson hardware. Set this to silence it and exercise the read-only/status paths anywhere:
 ```bash
-# Install the container tools
-bash jetson-containers/install.sh
-
-# Build a container with specific packages
-jetson-containers build pytorch                    # single package
-jetson-containers build pytorch jupyterlab         # multiple packages chained
-jetson-containers build --multiple pytorch tensorflow  # separate containers
-jetson-containers build --name=my_container pytorch    # custom name
-
-# List available packages
-jetson-containers build --list-packages
-jetson-containers build --show-packages
+JETSON_JOLT_SKIP_PLATFORM_CHECK=1 jetson-jolt status --format json
 ```
 
-### Running Containers
+### Tests
 ```bash
-# Run a container (pulls/builds if needed)
-jetson-containers run $(autotag l4t-pytorch)
-
-# Manual docker run
-sudo docker run --runtime nvidia -it --rm --network=host dustynv/l4t-pytorch:r36.2.0
+pytest tests/                                                   # the real suite (unittest-style, under tests/)
+pytest tests/ --cov=jetson_jolt --cov-report=xml               # with coverage (matches CI)
+pytest tests/test_sdk.py::TestStorageManager::test_parse_size_to_bytes   # a single test
+python -m unittest tests.test_sdk.TestSystemManager -v          # unittest runner alternative
+python test_migration.py                                        # standalone migration smoke-script (see note)
 ```
+`pytest` only collects `tests/` (see `[tool.pytest.ini_options] testpaths`). The root-level **`test_migration.py` is NOT collected by pytest** — it's a hand-run smoke script that prints results; run it directly. The `tests/test_sdk.py` cases only call read-only manager methods, so they pass on non-Jetson hardware.
 
-### System Setup (Direct Scripts)
+### Lint / format (CI enforces all of these against `jetson_jolt/`)
 ```bash
-# Run system setup scripts directly
-./scripts/setup-system.sh              # main system configuration
-./scripts/configure-docker.sh          # Docker daemon setup
-./scripts/configure-swap.sh            # memory/swap tuning
-./scripts/configure-ssd.sh             # storage configuration
+black jetson_jolt          # line-length 88; CI runs `black --check`
+isort jetson_jolt          # black profile; CI runs `isort --check-only`
+flake8 jetson_jolt         # CI hard-fails on E9,F63,F7,F82; other findings are warnings
+bandit -r jetson_jolt      # CI: medium severity + medium confidence, non-zero exit on findings
 ```
 
 ## Architecture
 
-### Core Structure
-- **`jetson-containers/`**: Git submodule containing the main container framework
-  - `jetson_containers/`: Python modules for build system (`build.py`, `container.py`, `packages.py`)
-  - `packages/`: Container package definitions organized by category (llm/, ml/, robotics/, etc.)
-  - `build.sh`/`run.sh`: Wrapper scripts for container operations
-  - `install.sh`: System installation script
+Two layers: a thin **CLI** and a reusable **SDK**.
 
-- **`scripts/`**: System configuration scripts for Jetson devices
-  - Environment setup, Docker configuration, hardware tuning
+- **`jetson_jolt/cli.py`** — the Click command group and every subcommand. It does presentation only: spins a Rich `Progress`, calls one or more SDK managers, and renders their results. The group-level callback runs `check_jetson_platform()` and warns (doesn't abort) when off-Jetson. `--version` reads `__version__` from `jetson_jolt/__init__.py`.
 
-- **`jetson_jolt/`**: Python CLI package for system management
-  - `cli.py`: Main Click-based command interface
-  - `utils.py`: Platform detection and script execution utilities
-  - Provides user-friendly interface to underlying scripts
+- **`jetson_jolt/sdk/`** — five manager classes, exported from `sdk/__init__.py`:
+  - `SystemManager` (`system.py`) — `probe_system()`, `format_probe_results()`, `create_env_profile()`, `load_config()`, plus `_get_platform_info()` / `_get_jetson_specific_info()`. The largest module; owns probing and profile generation.
+  - `DockerManager` (`docker.py`) — `setup_docker()`, `is_docker_installed()`, NVIDIA-runtime + data-root-on-NVMe configuration.
+  - `StorageManager` (`storage.py`) — `setup_swap_file()`, `configure_nvme_ssd()`, `disable_zram()`, `get_storage_info()`.
+  - `PowerManager` (`power.py`) — `get/set_power_mode()`, `get_available_power_modes()`, thermal/consumption info.
+  - `GUIManager` (`gui.py`) — `configure_gui()`, `get_gui_status()`, display/desktop-session detection.
 
-### Package System
-The container framework uses a modular package system where:
-- Each package has a `Dockerfile` and optional `config.py` for dynamic configuration
-- Packages specify dependencies, build requirements, and metadata via YAML headers or config files
-- The build system resolves dependencies and chains Dockerfiles together
-- Base images default to JetPack-compatible containers (l4t-base, l4t-jetpack, or ubuntu)
+  **Result protocol (important):** SDK methods return a plain `dict` with a `status` key — one of `success | warning | error | info | cancelled` — plus a `message` and an optional `details` list. The CLI branches on `status` to pick the icon/color and decides exit code (any `error` → `sys.exit(1)`). When adding or changing a manager method, keep this shape; the CLI depends on it.
 
-### Container Categories
-- **ML/AI**: PyTorch, TensorFlow, ONNX Runtime, transformers
-- **LLM**: SGLang, vLLM, MLC, text-generation-webui, ollama, llama.cpp
-- **VLM**: LLaVA, VILA, NanoLLM (vision-language models)
-- **Robotics**: ROS, Genesis, OpenVLA, LeRobot
-- **Computer Vision**: NanoOWL, SAM, CLIP, DeepStream
-- **Graphics**: Stable Diffusion, ComfyUI, NeRF Studio
+- **`jetson_jolt/utils.py`** — `check_jetson_platform()` / `get_jetson_info()` (inspect `/proc/device-tree/model`, `/etc/nv_tegra_release`, `nvcc`), `ensure_root()`, `format_size()`, and `get_script_path()`/`run_script()` (legacy helpers that still locate bash scripts in the package or repo `scripts/` dir — vestigial from the bash era).
 
-### Build Process
-1. Package scanning finds available packages under `jetson-containers/packages/`
-2. Dependency resolution determines build order
-3. Dockerfiles are chained together with intermediate images
-4. Build commands and logs are saved under `jetson-containers/logs/`
-5. Containers are tagged with L4T/JetPack version compatibility
+- **`scripts/`** — legacy bash scripts (`configure-*.sh`, `probe-system.sh`, `create-env-profile.sh`, `setup-system.sh`) kept for reference, plus **`scripts/system-config.yaml`**, the declarative config schema (`*.should_run: ask|yes|no`, swap size/path, power mode `0`/`1`/`2`, etc.) that mirrors what `setup`/`configure` honor.
 
-## Testing
-Test scripts are typically included with each package as `test.py` or `test.sh` files. The build system can run tests automatically during container builds.
+## Versioning & release
 
-## Version Management
-- `CUDA_VERSION`: Can be overridden to rebuild stack for different CUDA versions
-- `L4T_VERSION`: Automatically detected JetPack/L4T version for compatibility
-- Package versions are managed through config files and can be pinned or dynamically selected
+- **Source of truth: `jetson_jolt/__init__.py` `__version__`** (currently `0.8.0`). `setup.py` reads it by parsing that line; `cli.py` imports it. Bump it there.
+- **Conflict to be aware of:** `pyproject.toml` declares `dynamic = ["version"]` via `setuptools_scm` (`write_to = "jetson_jolt/_version.py"`), but nothing actually consumes `_version.py` and `__init__.py` is hardcoded. So the setuptools_scm path is effectively dead — don't rely on it; edit `__init__.py`. The repo also still ships **both** `setup.py` and `pyproject.toml`.
+- **Release is automated** (`.github/workflows/release.yml`): every push to `main` runs `bump2version` on `__init__.py` (bump type auto-inferred from recent commit messages — `breaking`/`major` → major, `feat`/`feature`/`minor` → minor, else patch; overridable via `workflow_dispatch`), tags, builds, creates a GitHub release, and publishes to PyPI. There is **no `.bumpversion.cfg`** — the workflow passes `--current-version` inline.
 
-## CLI Package Development
+## CI
 
-### Installation
-```bash
-# Development installation
-pip install -e .
+`.github/workflows/ci.yml` runs the test/lint matrix on Python **3.8–3.12**, smoke-tests `jetson-jolt --version` / `--help`, and uploads coverage to Codecov. `test-install.yml` validates `pip install jetson-jolt` from PyPI (and in a Docker image) on every published release.
 
-# Production installation
-pip install jetson-jolt
-```
+## Stale references (don't be misled)
 
-### GitHub Actions Pipelines
-- **CI Pipeline**: Tests across Python versions, linting, security scans
-- **Release Pipeline**: Automated version bumping and PyPI publishing on main branch merges
-- **Installation Testing**: Validates package installation across environments
+Several files still assume the old jetson-containers-submodule layout that **no longer exists in this repo**:
+- `ci.yml` checks out with `submodules: recursive` and shellchecks `jetson-containers/scripts/` — both no-ops/errors here since there's no submodule.
+- `_config.yml` (a GitHub Pages / `jekyll-seo-tag` config for the project's docs site) describes the project as building containers "using the jetson-containers framework."
 
-### CLI Commands Reference
-- `jetson-jolt probe [--output table|json|yaml] [--save file]`: System analysis
-- `jetson-jolt init [--profile-name name] [--force]`: Environment profile creation  
-- `jetson-jolt setup [--skip-docker] [--skip-swap] [--interactive]`: Complete setup
-- `jetson-jolt configure <docker|swap|ssd|power|gui>`: Component configuration
-- `jetson-jolt status [--format table|json]`: System status overview
+Treat this repo as the standalone `jetson-jolt` host-setup CLI. If you touch CI, the dangling `jetson-containers/` shellcheck step is a candidate for cleanup.
